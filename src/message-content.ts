@@ -143,7 +143,9 @@ export function projectMessageContent(input: ProjectMessageContentInput): Messag
     replyAnchorId(input.reply_to_message_id) ??
     replyAnchorId(raw?.reply_to_message_id);
   const links = sanitizeMessageLinks(
-    input.envelope?.links ?? (raw?.metadata as Record<string, unknown> | undefined)?.links,
+    input.envelope?.links ??
+      (input.envelope?.metadata as Record<string, unknown> | undefined)?.links ??
+      (raw?.metadata as Record<string, unknown> | undefined)?.links,
   );
   const base = (safeText: string): MessageContentBase => ({
     text: safeText,

@@ -222,6 +222,9 @@ describe('message page links', () => {
       envelope: { content: '「修复按钮」卡住了', mentioned_user_ids: [], links: [link] },
     });
     expect(fromEnvelope.links).toEqual([link]);
+    const cached = { content: "task", mentioned_user_ids: [], metadata: { links: [link] } };
+    expect(projectMessageContent({ content_type: "text", content: cached.content,
+      envelope: JSON.parse(JSON.stringify(cached)) }).links).toEqual([link]);
     const fromHistory = projectMessageContent({
       content_type: 'text',
       content: JSON.stringify({ content: '「修复按钮」卡住了', metadata: { links: [link] }, mentioned_user_ids: [] }),
