@@ -316,11 +316,19 @@ describe('SyncEngine', () => {
       h.store.upsertMessage(pending, false);
       const { upsertMessage: persistOne } = await import('../src/cache/index.js');
       await persistOne(h.db, pending);
+      await h.db.outbox.add({
+        outbox_id: '9', message_id: pending.id, local_message_id: '9',
+        channel_id: CHANNEL_ID, channel_type: CHANNEL_TYPE, from_uid: SELF_UID,
+        content_type: 'text', payload: pending.payload, created_at: 1, updated_at: 1,
+        attempt_count: 1, next_attempt_at: 0, status: 'pending',
+      });
 
       h.pageQueue.push(okPage([commit(7, {
         server_msg_id: '4242', local_message_id: '9', sender_id: '777777',
       })], 7));
       await h.engine.syncChannel(CHANNEL_ID, CHANNEL_TYPE);
+      expect(await h.db.outbox.count()).toBe(1);
+      expect(h.events.filter(e => e.type === 'outbox_state_changed')).toHaveLength(0);
       for (const rows of [h.store.getMessages(CHANNEL_ID, CHANNEL_TYPE), await h.db.messages_v2.toArray()]) {
         expect(rows).toHaveLength(2);
         expect(rows.find(m => m.local_message_id === '9')?.status).toBe('pending');
@@ -350,6 +358,12 @@ describe('SyncEngine', () => {
       h.store.upsertMessage(pending, false);
       const { upsertMessage: persistOne } = await import('../src/cache/index.js');
       await persistOne(h.db, pending);
+      await h.db.outbox.add({
+        outbox_id: '9', message_id: pending.id, local_message_id: '9',
+        channel_id: CHANNEL_ID, channel_type: CHANNEL_TYPE, from_uid: SELF_UID,
+        content_type: 'text', payload: pending.payload, created_at: 1, updated_at: 1,
+        attempt_count: 1, next_attempt_at: 0, status: 'pending',
+      });
 
       const patches: ConversationPatch[] = [];
       h.store.observeConversation(CHANNEL_ID, CHANNEL_TYPE, (_, p) => patches.push(p));
@@ -367,8 +381,23 @@ describe('SyncEngine', () => {
         ),
       );
 
+      // Fail the final queue mutation: no row, cursor or event may escape
+      // the aborted transaction. Retry the exact same page afterwards.
+      const replay = h.pageQueue[0]!;
+      const remove = vi.spyOn(h.db.outbox, 'delete').mockRejectedValueOnce(new Error('disk fault'));
+      await expect(h.engine.syncChannel(CHANNEL_ID, CHANNEL_TYPE)).rejects.toThrow('disk fault');
+      remove.mockRestore();
+      expect(await h.db.outbox.count()).toBe(1);
+      expect((await h.db.messages_v2.get(pending.id))?.status).toBe('pending');
+      expect(await h.db.sync_state.count()).toBe(0);
+      expect(h.events.filter(e => e.type === 'outbox_state_changed')).toHaveLength(0);
+      h.pageQueue.push(replay);
       const res = await h.engine.syncChannel(CHANNEL_ID, CHANNEL_TYPE);
 
+      expect(await h.db.outbox.count()).toBe(0);
+      expect(h.events.filter(e => e.type === 'outbox_state_changed')).toEqual([
+        expect.objectContaining({ status: 'sent', outbox_id: '9', server_message_id: '4242' }),
+      ]);
       expect(res.commits_applied).toBe(0); // ACK swap is NOT a newly inserted commit
       expect(patches).toHaveLength(1);
       expect(patches[0]!.removed).toEqual([]);

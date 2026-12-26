@@ -256,6 +256,34 @@ describe('reconnect → syncOnReconnect', () => {
     for (let i = 0; i < 8; i++) await Promise.resolve();
   };
 
+  it('keeps the second reconnect timer when the socket closes during recovery', async () => {
+    const { t, client } = await buildClient();
+    await authenticateClient(client);
+    await client.subscribeChannel('100', 1);
+
+    const sync = vi
+      .spyOn(client, 'syncChannel')
+      .mockImplementationOnce(async () => {
+        t.fireClose();
+        throw new Error('lost connection during sync');
+      })
+      .mockResolvedValue({
+        channel_id: '100',
+        channel_type: 1,
+        status: 'current',
+        commits_applied: 0,
+        pages_fetched: 1,
+        latest_pts_before: '0',
+        latest_pts_after: '0',
+      });
+
+    t.fireClose();
+    await drainReconnect();
+    await drainReconnect();
+    expect(sync).toHaveBeenCalledTimes(2);
+    expect(client.connectionState()).toBe('authenticated');
+  });
+
   it('calls syncChannel for the active subscription after reconnect', async () => {
     const { t, client } = await buildClient();
     await authenticateClient(client);

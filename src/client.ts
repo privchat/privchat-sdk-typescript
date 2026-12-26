@@ -876,7 +876,9 @@ export class PrivchatClient {
         callDifference: (req) => this.callSyncGetDifference(req),
         openConversation: (cid, ct) => this.openConversation(cid, ct),
         getCurrentUserId: () => this.lastAuth?.user_id,
-        emit: (event) => this.bus.emit(event),
+        emit: (event) => event.type === 'outbox_state_changed'
+          ? this.onOutboxMutation(event)
+          : this.bus.emit(event),
       });
       this.outboxEngine = outbox?.enabled === false
         ? null

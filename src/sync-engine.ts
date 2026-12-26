@@ -39,7 +39,7 @@ import type {
   GetDifferenceResponse,
   ServerCommit,
 } from './api-types.js';
-import type { SdkEvent } from './events.js';
+import type { SdkEvent, OutboxStateChangedEvent } from './events.js';
 
 /** Row shape as persisted (`MessageRecord` + its derived `sort_key`). */
 type StoredMessageRow = MessageRecord & { sort_key: string };
@@ -53,6 +53,7 @@ function stripRecordKey(row: StoredMessageRow): MessageRecord {
 
 /** Everything one page transaction committed, for publication afterwards. */
 interface PageCommit {
+  delivered: OutboxStateChangedEvent[];
   newlyInserted: number;
   ackSwaps: Array<{ localKey: string; acked: MessageRecord }>;
   upserts: MessageRecord[];
@@ -145,8 +146,7 @@ export interface SyncEngineDeps {
    *  hasn't authenticated yet — engine then conservatively treats every
    *  commit as foreign for unread purposes. */
   getCurrentUserId: () => string | undefined;
-  /** Emit on the L1 event bus. Engine uses this only for
-   *  `sync_full_rebuild_required`. */
+  /** Emit on the L1 event bus. Publish rebuild requests and durable outbox transitions. */
   emit: (event: SdkEvent) => void;
   /** Page size override (tests). Defaults to 100. */
   pageLimit?: number;
@@ -499,6 +499,7 @@ export class SyncEngine {
       db.channels,
       db.sync_state,
       db.cache_metadata,
+      db.outbox,
       async (): Promise<PageCommit> => {
         // Disk is authoritative — that is what makes concurrent tabs safe.
         // The memory fallback covers the window where a channel exists in
@@ -561,6 +562,7 @@ export class SyncEngine {
         const toUpsert: MessageRecord[] = [];
         const ackSwaps: Array<{ localKey: string; acked: MessageRecord }> = [];
 
+        const ownEchoes = new Map<string, string>();
         for (const { commit, resolved, revokeTarget } of entries) {
           const ptsBig = BigInt(commit.pts);
           if (ptsBig > maxPtsSeen) maxPtsSeen = ptsBig;
@@ -580,6 +582,7 @@ export class SyncEngine {
           // leaves the pending row in place forever, so the message shows
           // twice, one copy stuck at "sending".
           if (currentUserId !== undefined && commit.sender_id === currentUserId && commit.local_message_id !== undefined) {
+            ownEchoes.set(String(commit.server_msg_id), String(commit.local_message_id));
             const localKey = `l:${commit.local_message_id}`;
             const pending = onDisk.get(localKey);
             if (pending && pending.from_uid === currentUserId && pending.status === 'pending') {
@@ -709,11 +712,31 @@ export class SyncEngine {
             .first();
           if (row !== undefined) finalRows.push(row);
         }
+        // A difference can supply the missing send ACK. Retire the matching
+        // command with the page, including when a self-push arrived first.
+        const delivered: OutboxStateChangedEvent[] = [];
+        for (const row of finalRows) {
+          if (!currentUserId || row.from_uid !== currentUserId || row.status !== 'sent' ||
+              !row.local_message_id || !row.server_message_id ||
+              ownEchoes.get(row.server_message_id) !== row.local_message_id) continue;
+          const command = await db.outbox.where('local_message_id').equals(row.local_message_id).first();
+          if (!command || command.message_id !== row.id || command.from_uid !== currentUserId ||
+              command.channel_id !== channel_id || command.channel_type !== channel_type ||
+              (command.acked_server_message_id !== undefined &&
+               command.acked_server_message_id !== row.server_message_id)) continue;
+          await db.outbox.delete(command.outbox_id);
+          delivered.push({
+            type: 'outbox_state_changed', status: 'sent', channel_id, channel_type,
+            outbox_id: command.outbox_id, local_message_id: row.local_message_id,
+            server_message_id: row.server_message_id,
+          });
+        }
         const authoritative = finalRows.map(stripRecordKey);
         const finalChannel = (await db.channels.get(channel_id)) ?? nextChannel;
 
         return {
           newlyInserted,
+          delivered,
           ackSwaps: durableAcked,
           upserts: authoritative,
           nextChannel: finalChannel,
@@ -739,6 +762,7 @@ export class SyncEngine {
       store.upsertChannel(page.nextChannel);
     }
 
+    for (const event of page.delivered) this.deps.emit(event);
     return page.newlyInserted;
   }
 }
