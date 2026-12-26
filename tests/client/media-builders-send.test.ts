@@ -113,7 +113,7 @@ describe.each(builders)('buildSend%sInput reaches the durable outbox', (kind, bu
       cache: { enabled: true, db: new CacheDB(`media-builder-${kind}-${++dbCounter}`) },
     });
     await client.connect();
-    const input = build(`lid-${kind}`);
+    const input = build('9007199254740993');
     const result = await client.sendTextMessage(input);
 
     expect(result.status).toBe('queued');
@@ -121,7 +121,7 @@ describe.each(builders)('buildSend%sInput reaches the durable outbox', (kind, bu
     // read them back rather than guessing.
     const db = (client as unknown as { cacheDb: { outbox: { get(k: string): Promise<unknown> } } })
       .cacheDb;
-    const row = (await db.outbox.get(`lid-${kind}`)) as
+    const row = (await db.outbox.get('9007199254740993')) as
       | { payload_encoding?: string }
       | undefined;
     expect(row?.payload_encoding).toBe('message_envelope');

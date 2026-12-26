@@ -241,35 +241,41 @@ export class SyncEngine {
         throw e;
       }
 
-      // Empty + !has_more on the first page = "already current".
+      // Mirror Rust validate_difference_page before touching rows, ACKs or the cursor.
+      const invalid = () => new SyncRpcError({ code: 3, message: 'Invalid difference page' });
+      const pts = (raw: string) => {
+        if (typeof raw !== 'string' || !/^(0|[1-9][0-9]{0,19})$/.test(raw) ||
+            BigInt(raw) > 0xffff_ffff_ffff_ffffn) throw invalid();
+        return BigInt(raw);
+      };
+      let end = pts(cursor.value);
+      for (const commit of resp.commits) {
+        if (commit.channel_id !== channel_id || commit.channel_type !== channel_type ||
+            pts(commit.pts) !== end + 1n) throw invalid();
+        end++;
+      }
+      const current = pts(resp.current_pts);
+      if (end > current || resp.has_more !== (end < current) ||
+          (resp.has_more && !resp.commits.length)) throw invalid();
       if (resp.commits.length === 0) {
-        if (!resp.has_more) {
-          // Nothing to apply — only the observed server pts (observability
-          // + cursor seed). Still one transaction, same reason as a real
-          // page: cursor and projection are one fact.
-          await this.persistEmptyPage(
-            channel_id,
-            channel_type,
-            resp.current_pts,
-            cursor.value,
-          );
-          return {
-            channel_id,
-            channel_type,
-            status: appliedTotal > 0 ? 'synced' : 'current',
-            commits_applied: appliedTotal,
-            pages_fetched: pages,
-            latest_pts_before: before,
-            latest_pts_after: this.snapshotLatestPts(channel_id, channel_type, before),
-          };
-        }
-        // has_more=true with empty commits is anomalous; bail to avoid spin.
-        this.deps.warn('sync page returned empty commits with has_more=true', {
+        // Nothing to apply — only the observed server pts (observability
+        // + cursor seed). Still one transaction, same reason as a real
+        // page: cursor and projection are one fact.
+        await this.persistEmptyPage(
           channel_id,
           channel_type,
-          cursor: cursor.value,
-        });
-        break;
+          resp.current_pts,
+          cursor.value,
+        );
+        return {
+          channel_id,
+          channel_type,
+          status: appliedTotal > 0 ? 'synced' : 'current',
+          commits_applied: appliedTotal,
+          pages_fetched: pages,
+          latest_pts_before: before,
+          latest_pts_after: this.snapshotLatestPts(channel_id, channel_type, before),
+        };
       }
 
       // The page — rows, channel projection, cursor — commits atomically
@@ -320,15 +326,7 @@ export class SyncEngine {
 
   private resolveCursor(channel_id: string, channel_type: number): string {
     const channel = this.deps.store.getChannel(channel_id, channel_type);
-    const fromMem = channel?.latest_pts ?? '0';
-    // sync_state lives in IndexedDB only; we read it lazily on the first
-    // pass per channel-process lifetime via an async path that runs
-    // BEFORE the loop starts. To keep runSync synchronous in cursor
-    // resolution, we consult only the in-memory ChannelRecord here; the
-    // sync_state.latest_pts is opportunistically read at startup by the
-    // host app (via bootstrapChannels' future incarnation) and folded
-    // back into ChannelRecord. For now: in-memory record is the cursor.
-    return fromMem;
+    return channel?.gap_after_pts ?? channel?.latest_pts ?? '0';
   }
 
   private snapshotLatestPts(
@@ -370,7 +368,7 @@ export class SyncEngine {
         channel_type,
         min_loaded_at: previous?.min_loaded_at,
         max_loaded_at: previous?.max_loaded_at,
-        latest_pts: channel?.latest_pts ?? cursor,
+        latest_pts: channel?.gap_after_pts ?? channel?.latest_pts ?? cursor,
         last_sync_at: Date.now(),
       });
     });
@@ -400,6 +398,7 @@ export class SyncEngine {
       const resetPts: ChannelRecord = {
         ...channel,
         latest_pts: '0',
+        gap_after_pts: undefined,
       };
       this.deps.store.upsertChannel(resetPts);
       void this.deps.db.channels.put(resetPts).catch(() => {});
@@ -580,10 +579,10 @@ export class SyncEngine {
           // the self-push landing before the ACK. Skipping the swap there
           // leaves the pending row in place forever, so the message shows
           // twice, one copy stuck at "sending".
-          if (commit.local_message_id !== undefined) {
+          if (currentUserId !== undefined && commit.sender_id === currentUserId && commit.local_message_id !== undefined) {
             const localKey = `l:${commit.local_message_id}`;
             const pending = onDisk.get(localKey);
-            if (pending && pending.status === 'pending') {
+            if (pending && pending.from_uid === currentUserId && pending.status === 'pending') {
               const acked: MessageRecord = {
                 ...next,
                 // Identity is the pending row's, not the one minted for the
@@ -654,6 +653,13 @@ export class SyncEngine {
             candidate = { ...candidate, latest_pts: maxPtsSeen.toString() };
             mutated = true;
           }
+          if (candidate.gap_after_pts !== undefined && BigInt(cursor) > BigInt(candidate.gap_after_pts)) {
+            candidate = {
+              ...candidate,
+              gap_after_pts: BigInt(cursor) < BigInt(candidate.latest_pts) ? cursor : undefined,
+            };
+            mutated = true;
+          }
           if (maxTimestampSeen > channelBefore.updated_at) {
             candidate = { ...candidate, updated_at: maxTimestampSeen };
             mutated = true;
@@ -675,14 +681,14 @@ export class SyncEngine {
           }
         }
 
-        // Cursor last: mirrors channel.latest_pts so a cold cache can seed
-        // itself. `cursor` is the highest applied pts of this page.
+        // Persist only the contiguous prefix, even if a later push is already visible.
+        const projection = nextChannel ?? channelBefore;
         await cacheUpsertSyncState(db, {
           channel_id,
           channel_type,
           min_loaded_at: previousSyncState?.min_loaded_at,
           max_loaded_at: previousSyncState?.max_loaded_at,
-          latest_pts: nextChannel?.latest_pts ?? channelBefore?.latest_pts ?? cursor,
+          latest_pts: projection?.gap_after_pts ?? projection?.latest_pts ?? cursor,
           last_sync_at: Date.now(),
         });
 
@@ -780,7 +786,7 @@ export function commitToMessageRecord(
   // 份实现，也正是门禁测试调用的那一份。本地部分只剩 id 与 sent/received 判定。
   const inbound = canonicalFromSyncCommit({
     server_message_id: commit.server_msg_id,
-    local_message_id: commit.local_message_id,
+    local_message_id: selfUid !== undefined && !isOwn ? undefined : commit.local_message_id,
     channel_id,
     channel_type,
     from_uid: commit.sender_id,

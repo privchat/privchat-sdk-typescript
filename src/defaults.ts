@@ -59,9 +59,10 @@ export function defaultProtocolVersion(): string {
 // timestamp with a per-instance counter so concurrent calls within the
 // same millisecond stay distinct. Suitable as a `local_message_id` for
 // Phase 2's direct-send path.
-let counter = 0;
+let lastLocalId = 0n;
 export function generateLocalMessageId(): string {
-  counter = (counter + 1) & 0x3ff; // 10-bit rollover
-  const ms = BigInt(Date.now());
-  return ((ms << 12n) | BigInt(counter)).toString();
+  const floor = BigInt(Date.now()) << 12n;
+  // Carry overflow into the next logical millisecond, including on clock rollback.
+  lastLocalId = floor > lastLocalId ? floor : lastLocalId + 1n;
+  return lastLocalId.toString();
 }

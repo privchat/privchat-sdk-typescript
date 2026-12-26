@@ -75,21 +75,21 @@ describe('sendTextMessage records how it encoded the payload', () => {
     });
     await client.connect();
 
-    await client.sendTextMessage({ ...SAMPLE_INPUT, local_message_id: 'plain-1' });
+    await client.sendTextMessage({ ...SAMPLE_INPUT, local_message_id: '111' });
     await client.sendTextMessage({
       ...SAMPLE_INPUT,
-      local_message_id: 'reply-1',
+      local_message_id: '112',
       reply_to_message_id: '777',
     });
     await client.sendTextMessage({
       ...SAMPLE_INPUT,
-      local_message_id: 'mention-1',
+      local_message_id: '113',
       mentioned_user_ids: ['4242'],
     });
 
-    const plain = await getOutboxByLocalMessageId((client as any).cacheDb, 'plain-1');
-    const reply = await getOutboxByLocalMessageId((client as any).cacheDb, 'reply-1');
-    const mention = await getOutboxByLocalMessageId((client as any).cacheDb, 'mention-1');
+    const plain = await getOutboxByLocalMessageId((client as any).cacheDb, '111');
+    const reply = await getOutboxByLocalMessageId((client as any).cacheDb, '112');
+    const mention = await getOutboxByLocalMessageId((client as any).cacheDb, '113');
 
     expect(plain?.payload_encoding).toBe('raw_utf8');
     expect(reply?.payload_encoding).toBe('message_envelope');
@@ -315,4 +315,12 @@ describe('online success path leaves outbox empty', () => {
     const all = await listOutboxEntries((client as any).cacheDb);
     expect(all).toEqual([]);
   });
+});
+
+it.each(['0', '01', '-1', 'bad', '18446744073709551616'])('rejects invalid identity %s before persistence', async id => {
+  const t = new FakeTransport();
+  authResponder(t);
+  client = await newAuthedClient(t, 'outbox-zero');
+  await expect(client.sendTextMessage({ ...SAMPLE_INPUT, local_message_id: id })).rejects.toThrow('non-zero');
+  expect(client.getCachedMessages(SAMPLE_INPUT.channel_id, 1)).toHaveLength(0);
 });

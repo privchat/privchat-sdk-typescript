@@ -145,8 +145,17 @@ describe('inbound push → cache absorption', () => {
       encodePushMessageRequest(samplePush({ message_seq: 50, from_uid: '999' })),
     );
 
+    fireOneWay(
+      t,
+      MessageType.PushMessageRequest,
+      encodePushMessageRequest(samplePush({ message_seq: 50, from_uid: '999' })),
+    );
+
     const after = client.cachedChannels()[0]!;
     expect(after.latest_pts).toBe('50');
+    expect(after.gap_after_pts).toBe('0');
+    await client.bootstrapChannels();
+    expect(client.cachedChannels()[0]).toMatchObject({ latest_pts: '50', gap_after_pts: '0' });
     expect(after.unread_count).toBe(1);
   });
 

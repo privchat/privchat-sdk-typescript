@@ -873,3 +873,23 @@ Wire format is identical to the Rust `privchat-sdk` (verified by cross-language 
 ## License
 
 Apache-2.0
+
+### WebSocket Gate failover
+
+```ts
+const client = new PrivchatClient({
+  gatewayUrls: ['wss://a.example.org/gate', 'wss://b.example.org/gate'],
+  gatewayTimeoutMs: 10_000,
+});
+await client.connect();
+```
+
+Use trusted endpoints for the same account domain. Supply either a single
+`url`, a connector, or `gatewayUrls`. All list entries must use the same
+WebSocket scheme. A dial tries each distinct URL once, with a per-Gate
+timeout (default 10 seconds). The next dial starts after the last attempted
+Gate. Disconnect cancels the pass. Authentication follows transport setup.
+
+For text retries, reuse the original nonzero decimal u64 `local_message_id`.
+The built-in generator is monotonic within a module instance only. Hosts
+sharing an outbox across tabs should coordinate ID allocation.

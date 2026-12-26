@@ -1,3 +1,4 @@
+import { gatewayConnector } from './gateways.js';
 import { requireCanonicalDeviceId } from './device-id.js';
 import {
   TransportClient,
@@ -184,6 +185,10 @@ export interface PrivchatClientOptions
    * but typed strictly as a `Transport` instance (no string discriminator).
    */
   transport?: TransportConnector;
+  /** Ordered alternative to url/transport. Only include trusted Gates of one deployment. */
+  gatewayUrls?: readonly string[];
+  /** Per-Gate dial deadline in list mode. Defaults to 10 seconds. */
+  gatewayTimeoutMs?: number;
   /**
    * Override the auto-detected ClientInfo used by `authenticate()`. Has no
    * effect on Layer-1 `authorize()` (caller passes the full request).
@@ -826,11 +831,14 @@ export class PrivchatClient {
       heartbeat,
       cache,
       outbox,
+      gatewayUrls, gatewayTimeoutMs, transport,
       ...rest
     } = options;
+    const connector = transport ?? rest.connector;
     this.transport = new TransportClient({
       ...rest,
-      connector: options.transport,
+      connector: gatewayUrls === undefined ? connector :
+        gatewayConnector(gatewayUrls, gatewayTimeoutMs ?? 10_000, { ...rest, connector }),
     });
     this.clientInfo = ci ?? defaultClientInfo();
     this.deviceInfo = di ?? omitId(defaultDeviceInfo(''));
@@ -1824,6 +1832,9 @@ export class PrivchatClient {
       payloadEncoding = 'raw_utf8';
     }
     const localMsgId = input.local_message_id ?? generateLocalMessageId();
+    if (!/^[1-9][0-9]{0,19}$/.test(localMsgId) || BigInt(localMsgId) > 0xffff_ffff_ffff_ffffn) {
+      throw new Error('local_message_id must be non-zero canonical u64');
+    }
     const req: SendMessageRequest = {
       setting: { need_receipt: false, signal: 0 },
       client_seq: input.client_seq ?? 0,
@@ -2026,7 +2037,7 @@ export class PrivchatClient {
     let next = channel;
     let mutated = false;
     if (acked.pts !== undefined && BigInt(acked.pts) > BigInt(channel.latest_pts)) {
-      next = { ...next, latest_pts: acked.pts };
+      next = observePts(next, acked.pts);
       mutated = true;
     }
     if (acked.timestamp > channel.updated_at) {
@@ -2296,8 +2307,9 @@ export class PrivchatClient {
           payload.peer_user_id !== undefined && payload.peer_user_id !== 0
             ? String(payload.peer_user_id)
             : undefined,
-        // Phase 4: latest_pts is populated by inbound push, not bootstrap.
-        latest_pts: '0',
+        // Entity refresh has no stream cursor. Preserve any outstanding gap.
+        latest_pts: existing?.latest_pts ?? '0',
+        gap_after_pts: existing?.gap_after_pts,
         read_pts: selfPts !== undefined ? String(selfPts) : '0',
         peer_read_pts: peerPts !== undefined ? String(peerPts) : undefined,
         unread_count: payload.unread_count ?? 0,
@@ -4191,7 +4203,11 @@ export class PrivchatClient {
    */
   private absorbPushIntoCache(push: PushMessageRequest): void {
     if (this.cacheStore === null || this.cacheDb === null) return;
-    const incoming = pushToMessageRecord(push);
+    const raw = pushToMessageRecord(push);
+    // Local IDs are sender-scoped. Never match another user's echo to our outbox.
+    const incoming = this.lastAuth && raw.from_uid !== this.lastAuth.user_id
+      ? { ...raw, local_message_id: undefined }
+      : raw;
 
     // Local-trumps-self-push merge. Direct-channel push fan-out delivers
     // a copy of our own outgoing message back to us; without this guard
@@ -4242,7 +4258,7 @@ export class PrivchatClient {
       const wasLatest = ptsBig === BigInt(channel.latest_pts);
       const becomesLatest = ptsBig > BigInt(channel.latest_pts);
       if (becomesLatest) {
-        next = { ...next, latest_pts: record.pts };
+        next = observePts(next, record.pts);
         mutated = true;
       }
       const timestampAdvanced = record.timestamp > channel.updated_at;
@@ -4342,7 +4358,7 @@ export class PrivchatClient {
       // it the "you are now friends" grey line raises the badge by one.
       const isOwnMessage = this.lastAuth?.user_id === record.from_uid;
       const isSystemMessage = record.message_type === 'system';
-      if (!isOwnMessage && !isSystemMessage && !record.revoked && ptsBig > BigInt(channel.read_pts)) {
+      if (!existing && !isOwnMessage && !isSystemMessage && !record.revoked && ptsBig > BigInt(channel.read_pts)) {
         next = { ...next, unread_count: channel.unread_count + 1 };
         mutated = true;
       }
@@ -4541,10 +4557,7 @@ export class PrivchatClient {
   private scheduleReconnect(): void {
     // Idempotent: a transient-auth retry and the transport close handler can
     // both request scheduling for the same drop — keep exactly one timer.
-    if (this.reconnectTimer !== null) {
-      clearTimeout(this.reconnectTimer);
-      this.reconnectTimer = null;
-    }
+    if (this.reconnectTimer !== null || this.userInitiatedDisconnect || this.disposed || !this.lastAuth) return;
     if (this.reconnectAttempt >= this.reconnectOpts.maxAttempts) {
       this.setState('disconnected', 'reconnect attempts exhausted');
       this.reconnectAttempt = 0;
@@ -4573,6 +4586,7 @@ export class PrivchatClient {
       this.scheduleReconnect();
       return;
     }
+    if (this.userInitiatedDisconnect || !this.lastAuth) return;
     this.setState('connected');
     // Replay last authenticate (clears lastAuth on terminal failure).
     const { user_id, access_token, device_id } = this.lastAuth;
@@ -4584,6 +4598,7 @@ export class PrivchatClient {
       // auth-failure recovery, it does not truncate the reconnect.
       await this.authenticate(user_id, access_token, device_id);
     } catch (e) {
+      if (this.userInitiatedDisconnect || !this.lastAuth) return;
       // authenticate() already emitted auth_expired / session_expired and
       // adjusted state. A terminal failure (incl. a failed refresh →
       // SessionExpiredError) means the host must re-login — stop the cycle.
@@ -4604,10 +4619,14 @@ export class PrivchatClient {
       } catch {
         /* best-effort teardown */
       }
+      if (this.userInitiatedDisconnect || !this.lastAuth) return;
       this.setState('reconnecting', 'authenticate failed; retrying');
       this.scheduleReconnect();
       return;
     }
+    // Reset before replay: a second close during sync must retain its own timer.
+    if (this.state !== 'authenticated') return;
+    this.cancelReconnect();
     // Auth succeeded → replay subscriptions (best-effort; surface failures via events).
     for (const req of this.activeSubscriptions.values()) {
       try {
@@ -4629,7 +4648,6 @@ export class PrivchatClient {
     // 算出来的，不需要持久化队列——网络一恢复就重扫一遍会话列表即可，
     // 也就不会出现「队列说没了、实体其实还缺着」的第二份真源。
     this.queueUnresolvedDmPeers();
-    this.cancelReconnect();
   }
 
   /**
@@ -4970,4 +4988,12 @@ function stringifyReason(e: unknown): string {
 function formatTransientError(e: unknown): string {
   if (e instanceof Error) return `transient: ${e.name}: ${e.message}`;
   return `transient: ${String(e)}`;
+}
+
+// The preview can follow a new tail immediately, but the next difference
+// request must start before the first hole even if further pushes arrive.
+function observePts(channel: ChannelRecord, pts: string): ChannelRecord {
+  const gap = channel.gap_after_pts ??
+    (BigInt(pts) > BigInt(channel.latest_pts) + 1n ? channel.latest_pts : undefined);
+  return { ...channel, latest_pts: pts, gap_after_pts: gap };
 }

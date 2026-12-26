@@ -599,7 +599,7 @@ describe('reconnect storm control (P0-12 parity with the Rust SDK)', () => {
     };
     const client = new PrivchatClient({
       transport: t,
-      reconnect: { enabled: true, initialDelayMs: 50, maxDelayMs: 50, multiplier: 1 },
+      reconnect: { enabled: true, initialDelayMs: 50, maxDelayMs: 50, multiplier: 1, maxAttempts: 2 },
     });
     await client.connect();
     await authenticateClient(client);

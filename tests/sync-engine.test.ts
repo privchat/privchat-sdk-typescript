@@ -293,9 +293,43 @@ describe('SyncEngine', () => {
   });
 
   describe('Case 4: local-echo ACK via sync', () => {
+    it('keeps our pending row when another sender uses the same local ID', async () => {
+      const h = newHarness({ selfUid: SELF_UID });
+      seedChannel(h.store, { latest_pts: '6' });
+
+      // Pre-seed a pending row keyed by l:9, in BOTH memory + IndexedDB
+      // (IndexedDB seed is what makes the swap test meaningful — we want
+      // to confirm the persisted pending row is deleted alongside the
+      // memory row, not just shadowed by the new acked row).
+      const pending: MessageRecord = {
+        id: 'r-9',
+        channel_id: CHANNEL_ID,
+        channel_type: CHANNEL_TYPE,
+        local_message_id: '9',
+        from_uid: SELF_UID,
+        message_type: 'text',
+        content: 'hello',
+        payload: new Uint8Array(),
+        timestamp: 1_700_000_000_500,
+        status: 'pending',
+      };
+      h.store.upsertMessage(pending, false);
+      const { upsertMessage: persistOne } = await import('../src/cache/index.js');
+      await persistOne(h.db, pending);
+
+      h.pageQueue.push(okPage([commit(7, {
+        server_msg_id: '4242', local_message_id: '9', sender_id: '777777',
+      })], 7));
+      await h.engine.syncChannel(CHANNEL_ID, CHANNEL_TYPE);
+      for (const rows of [h.store.getMessages(CHANNEL_ID, CHANNEL_TYPE), await h.db.messages_v2.toArray()]) {
+        expect(rows).toHaveLength(2);
+        expect(rows.find(m => m.local_message_id === '9')?.status).toBe('pending');
+      }
+    });
+
     it('updates the pending row in place when a commit echoes local_message_id', async () => {
       const h = newHarness({ selfUid: SELF_UID });
-      seedChannel(h.store);
+      seedChannel(h.store, { latest_pts: '6' });
 
       // Pre-seed a pending row keyed by l:9, in BOTH memory + IndexedDB
       // (IndexedDB seed is what makes the swap test meaningful — we want
@@ -370,8 +404,9 @@ describe('SyncEngine', () => {
       const patches: ConversationPatch[] = [];
       h.store.observeConversation(CHANNEL_ID, CHANNEL_TYPE, (_, p) => patches.push(p));
 
-      // Second pass: same commits. Server returns same payload because nothing
-      // moved. Engine should detect dedupe-skip on each commit.
+      // Replay a valid page after losing the in-memory cursor.
+      // Existing durable rows must prevent a second unread bump.
+      h.store.upsertChannel({ ...h.store.getChannel(CHANNEL_ID, CHANNEL_TYPE)!, latest_pts: '0' });
       h.pageQueue.push(okPage([commit(1), commit(2)], 2));
       const res = await h.engine.syncChannel(CHANNEL_ID, CHANNEL_TYPE);
 
@@ -436,7 +471,7 @@ describe('SyncEngine', () => {
       seedChannel(h.store);
       // Each page returns has_more=true, forcing the loop to hit the cap.
       for (let i = 0; i < 5; i++) {
-        h.pageQueue.push(okPage([commit(i * 10 + 1), commit(i * 10 + 2)], 999, true));
+        h.pageQueue.push(okPage([commit(i * 2 + 1), commit(i * 2 + 2)], 999, true));
       }
       const res = await h.engine.syncChannel(CHANNEL_ID, CHANNEL_TYPE);
       expect(res.status).toBe('synced');
@@ -471,12 +506,13 @@ describe('SyncEngine', () => {
   describe('Case 9: sender = other + pts > read_pts → unread bumps by N', () => {
     it('counts only commits past read_pts from foreign senders', async () => {
       const h = newHarness({ selfUid: SELF_UID });
-      seedChannel(h.store, { read_pts: '5', unread_count: 0 });
+      seedChannel(h.store, { latest_pts: '2', read_pts: '5', unread_count: 0 });
 
       h.pageQueue.push(
         okPage(
           [
             commit(3), // pts <= read_pts → skip
+            commit(4),
             commit(5), // pts == read_pts → skip
             commit(6), // qualifies
             commit(7), // qualifies
@@ -503,6 +539,7 @@ describe('SyncEngine', () => {
 
       // Second pass: server returns the same 3 commits (e.g. cache had to
       // reissue last_pts for whatever reason). Should be dedupe-skipped.
+      h.store.upsertChannel({ ...h.store.getChannel(CHANNEL_ID, CHANNEL_TYPE)!, latest_pts: '0' });
       h.pageQueue.push(okPage([commit(1), commit(2), commit(3)], 3));
       await h.engine.syncChannel(CHANNEL_ID, CHANNEL_TYPE);
       expect(h.store.getChannel(CHANNEL_ID, CHANNEL_TYPE)!.unread_count).toBe(3);
@@ -513,7 +550,7 @@ describe('SyncEngine', () => {
     it('ACK swap stays out of the unread tally even with pts > read_pts', async () => {
       const selfStr = '7';
       const h = newHarness({ selfUid: selfStr });
-      seedChannel(h.store, { read_pts: '0', unread_count: 0 });
+      seedChannel(h.store, { latest_pts: '9', read_pts: '0', unread_count: 0 });
 
       const pending: MessageRecord = {
         id: 'r-99',
@@ -613,8 +650,8 @@ describe('SyncEngine', () => {
       const h = newHarness({ selfUid: SELF_UID });
       seedChannel(h.store, { channel_id: '100', channel_type: 1 });
       seedChannel(h.store, { channel_id: '200', channel_type: 1 });
-      h.pageQueue.push(okPage([commit(1)], 1));
-      h.pageQueue.push(okPage([commit(2)], 2));
+      h.pageQueue.push(okPage([commit(1, { channel_id: '100' })], 1));
+      h.pageQueue.push(okPage([commit(1, { channel_id: '200', server_msg_id: '2002' })], 1));
 
       const [a, b] = await Promise.all([
         h.engine.syncChannel('100', 1),
@@ -663,7 +700,7 @@ describe('commitToMessageRecord', () => {
 describe('SyncEngine — durable state is the published state', () => {
   it('publishes the stored id on content drift, not a freshly minted one', async () => {
     const h = newHarness({ selfUid: SELF_UID });
-    seedChannel(h.store);
+    seedChannel(h.store, { latest_pts: '6' });
     const { upsertMessage: persistOne } = await import('../src/cache/index.js');
 
     // A row already on disk with a stable identity — as a previous sync,
@@ -745,7 +782,7 @@ describe('SyncEngine — durable state is the published state', () => {
     };
 
     const engineA = build(dbA, okPage([commit(1, { server_msg_id: '1', sender_id: PEER_UID })], 1));
-    const engineB = build(dbB, okPage([commit(2, { server_msg_id: '2', sender_id: PEER_UID })], 2));
+    const engineB = build(dbB, okPage([commit(1, { server_msg_id: '1', sender_id: PEER_UID }), commit(2, { server_msg_id: '2', sender_id: PEER_UID })], 2));
 
     await Promise.all([
       engineA.syncChannel(CHANNEL_ID, CHANNEL_TYPE),
@@ -823,4 +860,38 @@ describe('SyncEngine — durable state is the published state', () => {
       expect(ch?.unread_count).toBe(1);
     }
   });
+});
+
+describe('difference validation before persistence', () => {
+  it.each([
+    okPage([commit(1), commit(3)], 3),
+    okPage([commit(1), commit(1)], 1),
+    okPage([commit(1, { channel_id: 'wrong' })], 1),
+    okPage([commit(1, { channel_type: 99 })], 1),
+    okPage([commit(1)], 0),
+    okPage([commit(1)], 2, false),
+    okPage([commit(1)], 1, true),
+    okPage([], 1, true),
+    okPage([], 1, false),
+  ])('rejects malformed page %# and retries from the same cursor', async page => {
+    const h = newHarness();
+    seedChannel(h.store);
+    h.pageQueue.push(page, okPage([commit(1)], 1));
+    await expect(h.engine.syncChannel(CHANNEL_ID, CHANNEL_TYPE)).rejects.toMatchObject({ body: { code: 3 } });
+    expect(await h.db.messages_v2.count()).toBe(0);
+    expect(h.store.getChannel(CHANNEL_ID)?.latest_pts).toBe('0');
+    await h.engine.syncChannel(CHANNEL_ID, CHANNEL_TYPE);
+    expect(h.callsLog.map(c => c.last_pts)).toEqual(['0', '0']);
+  });
+});
+
+it('fills a push gap across pages without lowering the visible tail', async () => {
+  const h = newHarness();
+  seedChannel(h.store, { latest_pts: '5', gap_after_pts: '1' });
+  h.pageQueue.push(okPage([commit(2), commit(3)], 5, true), okPage([commit(4), commit(5)], 5));
+  await h.engine.syncChannel(CHANNEL_ID, CHANNEL_TYPE);
+  expect(h.callsLog.map(c => c.last_pts)).toEqual(['1', '3']);
+  expect(h.store.getChannel(CHANNEL_ID)?.latest_pts).toBe('5');
+  expect(h.store.getChannel(CHANNEL_ID)?.gap_after_pts).toBeUndefined();
+  expect((await h.db.channels.get(CHANNEL_ID))?.gap_after_pts).toBeUndefined();
 });

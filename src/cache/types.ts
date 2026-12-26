@@ -154,6 +154,8 @@ export interface ChannelRecord {
    *  lifted by 20900 resync recovery. Defaults to `"0"` at bootstrap;
    *  reset to `"0"` after a SyncChannelResyncRequired-driven resync. */
   latest_pts: IdString;
+  /** Last contiguous cursor while push/ACK has observed a later, non-adjacent PTS. */
+  gap_after_pts?: IdString;
   /** Per-user high-water mark from `channel_read_cursor.last_read_pts`.
    *  Defaults to `"0"` on bootstrap when the server has no cursor row
    *  for this channel (fresh account / never marked read). */
