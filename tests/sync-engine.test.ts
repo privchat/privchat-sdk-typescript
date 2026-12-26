@@ -194,6 +194,18 @@ function ptsErr(code: number, dataObj?: Record<string, unknown>): SyncRpcError {
 // ----- Tests -----
 
 describe('SyncEngine', () => {
+  it('consumes server unread once across pages and counts subsequent messages', async () => {
+    const h = newHarness({ selfUid: SELF_UID });
+    seedChannel(h.store, { unread_count: 2, unread_backfill_remaining: 2 });
+    h.pageQueue.push(okPage([commit(1), commit(2, { sender_id: SELF_UID })], 3, true));
+    h.pageQueue.push(okPage([commit(3)], 3));
+    await h.engine.syncChannel(CHANNEL_ID, CHANNEL_TYPE);
+    expect(h.store.getChannel(CHANNEL_ID, CHANNEL_TYPE)?.unread_count).toBe(2);
+    h.pageQueue.push(okPage([commit(4)], 4));
+    await h.engine.syncChannel(CHANNEL_ID, CHANNEL_TYPE);
+    expect(h.store.getChannel(CHANNEL_ID, CHANNEL_TYPE)?.unread_count).toBe(3);
+  });
+
   it('applies a missed revoke to the original row without inserting an event or unread', async () => {
     const h = newHarness({ selfUid: SELF_UID });
     seedChannel(h.store);

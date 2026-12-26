@@ -180,6 +180,8 @@ export interface ChannelRecord {
    *  by merge / dedup / cursor logic. */
   server_current_pts?: IdString;
   unread_count: number;
+  /** Entity unread already counted by the server but not yet seen in difference pages. */
+  unread_backfill_remaining?: number;
   last_message_preview?: string;
   /** Canonical content type of the most-recent message ('text' / 'image'
    *  / 'system' / …), as resolved by `derivePreview`. The conversation-

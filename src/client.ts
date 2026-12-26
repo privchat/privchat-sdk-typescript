@@ -2296,6 +2296,12 @@ export class PrivchatClient {
       const peerPts = bucket?.peer?.last_read_pts;
       const serverUpdatedAt = payload.last_msg_timestamp ?? 0;
       const existing = store.getChannel(channel_id, channel_type);
+      // Channel entities have no PTS head. Preserve the portion of the badge
+      // represented by local rows across repeated bootstraps at the same read cursor.
+      const represented = existing && existing.read_pts === String(selfPts ?? 0)
+        ? Math.max(0, existing.unread_count - (existing.unread_backfill_remaining ?? 0))
+        : 0;
+      const pending = Math.max(0, (payload.unread_count ?? 0) - represented);
       // Preview content is derived from locally loaded messages, so channel
       // sync must NEVER blank it: an older-but-real last-message line beats an
       // empty row (the previous "invalidate until history loads" rule left
@@ -2315,6 +2321,7 @@ export class PrivchatClient {
         read_pts: selfPts !== undefined ? String(selfPts) : '0',
         peer_read_pts: peerPts !== undefined ? String(peerPts) : undefined,
         unread_count: payload.unread_count ?? 0,
+        unread_backfill_remaining: pending || undefined,
         last_message_preview: existing?.last_message_preview,
         last_message_type: existing?.last_message_type,
         last_message_revoked: existing?.last_message_revoked,
@@ -4006,6 +4013,7 @@ export class PrivchatClient {
       ...channel,
       read_pts: new_read_pts,
       unread_count: 0,
+      unread_backfill_remaining: undefined,
     };
     this.cacheStore.upsertChannel(next);
     void this.cacheDb.channels.put(next).catch(() => {});

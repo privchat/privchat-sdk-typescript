@@ -623,7 +623,7 @@ export class SyncEngine {
           const isOwnMessage =
             currentUserId !== undefined && commit.sender_id === currentUserId;
           const ptsAboveRead = BigInt(commit.pts) > BigInt(readPts);
-          if (!isOwnMessage && ptsAboveRead && next.revoked !== true) {
+          if (!isOwnMessage && ptsAboveRead && next.revoked !== true && next.message_type !== 'system') {
             unreadBump += 1;
           }
         }
@@ -668,9 +668,12 @@ export class SyncEngine {
             mutated = true;
           }
           if (unreadBump > 0) {
+            const pending = channelBefore.unread_backfill_remaining ?? 0;
+            const covered = Math.min(pending, unreadBump);
             candidate = {
               ...candidate,
-              unread_count: channelBefore.unread_count + unreadBump,
+              unread_count: channelBefore.unread_count + unreadBump - covered,
+              unread_backfill_remaining: (pending - covered) || undefined,
             };
             mutated = true;
           }
