@@ -190,3 +190,46 @@ it('rolls back a failed roster page and retries from the previous watermark', as
   expect(await client.cachedGroupMembers('23')).toMatchObject([{ user_id: '7', role: 'owner' }]);
   await db.delete();
 });
+
+it('resumes a 10,001-member roster at the page budget and applies subsequent removals', async () => {
+  const { CacheDB } = await import('../../src/cache-idb.js');
+  const { uniqueDbName } = await import('./unique-db.js');
+  const db = new CacheDB(uniqueDbName('large-roster'));
+  const client = new PrivchatClient({ transport: new FakeTransport(), cache: { enabled: true, db } });
+  const group = '9007199254740995';
+  const starts: number[] = [];
+  const uid = (index: number) => String(9007199254740993n + BigInt(index));
+  const rpc = async (_route: string, req: { scope: string; since_version: number; limit: number }) => {
+    expect(req.scope).toBe(group);
+    const start = req.since_version;
+    starts.push(start);
+    if (start === 10001) return {
+      items: [1, 200, 10001].map((id, i) => ({
+        entity_id: group + ':' + uid(id), version: 10002 + i, deleted: true,
+      })),
+      next_version: 10004,
+    };
+    const next = Math.min(start + req.limit, 10001);
+    return {
+      items: Array.from({ length: next - start }, (_, i) => {
+        const version = start + i + 1;
+        return { entity_id: group + ':' + uid(version), version, payload: { role: 0 } };
+      }),
+      next_version: next, has_more: next < 10001,
+    };
+  };
+  Object.defineProperty(client, 'rpcCallTyped', { value: rpc });
+  try {
+    await expect(client.syncGroupMembers(group)).rejects.toThrow('page budget');
+    expect(await client.cachedGroupMemberCount(group)).toBe(10000);
+    expect(await client.syncGroupMembers(group)).toBe(1);
+    expect(await client.syncGroupMembers(group)).toBe(3);
+    expect(starts).toEqual([...Array.from({ length: 51 }, (_, i) => i * 200), 10001]);
+    const ids = new Set((await client.cachedGroupMembers(group)).map(row => row.user_id));
+    expect(ids.size).toBe(9998);
+    for (const id of [1, 200, 10001]) expect(ids.has(uid(id))).toBe(false);
+    for (const id of [2, 199, 201, 10000]) expect(ids.has(uid(id))).toBe(true);
+  } finally {
+    await db.delete();
+  }
+}, 60000);
