@@ -3,6 +3,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { CacheDB } from '../../src/cache-idb.js';
 import {
+  decodeSubscribeRequest,
   encodeAuthorizationResponse,
   encodeSubscribeResponse,
   PrivchatClient,
@@ -158,6 +159,29 @@ describe('auto-reconnect', () => {
 
     expect(seen).toEqual([{ reason: 'terminal', code: 10009 }]);
     expect(client.connectionState()).toBe('disconnected');
+  });
+
+  it('replays only the retained working set after capacity eviction', async () => {
+    const t = new FakeTransport();
+    const seen: string[] = [];
+    t.responder = pkt => {
+      if (pkt.bizType === 1) return encodeAuthorizationResponse({ success: true });
+      const req = decodeSubscribeRequest(pkt.payload);
+      if (req.action === SubscribeAction.Subscribe) seen.push(req.channel_id);
+      return encodeSubscribeResponse({ ...req, reason_code: 0 });
+    };
+    const client = new PrivchatClient({
+      transport: t,
+      reconnect: { enabled: true, initialDelayMs: 50, maxDelayMs: 50, multiplier: 1 },
+    });
+    await client.connect();
+    await authenticateClient(client);
+    for (let id = 1; id <= 40; id++) await client.subscribeChannel(String(id), 2);
+    await client.unsubscribeChannel('15', 2);
+    seen.length = 0;
+    t.fireClose();
+    await advance(100);
+    expect(seen).toEqual(Array.from({ length: 32 }, (_, i) => String(i + 9)).filter(id => id !== '15'));
   });
 
   it('replays active subscriptions after reconnect', async () => {

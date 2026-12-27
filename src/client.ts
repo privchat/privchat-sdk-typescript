@@ -781,6 +781,8 @@ export class PrivchatClient {
   /** Tracks whether the outbox was non-empty on the last notify pass.
    *  Drives `outbox_drained` emits on the empty-transition. */
   private outboxLastNonEmpty = false;
+  private subscriptionQueue = Promise.resolve();
+  private subscriptionEpoch = 0;
   /** Active subscriptions tracked by `subscribe(req)` / `subscribeChannel()`, keyed by `channel_id::channel_type`. Replayed on reconnect. */
   private readonly activeSubscriptions = new Map<string, SubscribeRequest>();
   /** Set true when caller invokes `disconnect()` so the close handler skips reconnect. */
@@ -1167,6 +1169,7 @@ export class PrivchatClient {
       this.criticalSyncGeneration += 1;
       this.setReadiness('disconnected');
       this.lastAuth = null;
+      this.subscriptionEpoch++;
       this.activeSubscriptions.clear();
       this.setState('disconnected');
     }
@@ -1223,6 +1226,7 @@ export class PrivchatClient {
         /* swallow — instance is going away regardless */
       }
       this.lastAuth = null;
+      this.subscriptionEpoch++;
       this.activeSubscriptions.clear();
       this.setState('disconnected', 'disposed');
     }
@@ -1335,15 +1339,38 @@ export class PrivchatClient {
     req: SubscribeRequest,
     opts: RequestOptions = {},
   ): Promise<SubscribeResponse> {
+    return this.queueSubscription(epoch => this.sendSubscription(req, opts, epoch));
+  }
+
+  // Serialize the full release/replace operation, including reconnect replay.
+  private queueSubscription<T>(work: (epoch: number) => Promise<T>): Promise<T> {
+    const epoch = this.subscriptionEpoch;
+    const operation = this.subscriptionQueue.then(() => {
+      if (epoch !== this.subscriptionEpoch) throw new Error('Subscription session changed');
+      return work(epoch);
+    });
+    this.subscriptionQueue = operation.then(() => undefined, () => undefined);
+    return operation;
+  }
+
+  private async sendSubscription(
+    req: SubscribeRequest, opts: RequestOptions, epoch: number,
+  ): Promise<SubscribeResponse> {
     const raw = await this.transport.request(encodeSubscribeRequest(req), {
       bizType: MessageType.SubscribeRequest,
       timeoutMs: opts.timeoutMs,
     });
+    if (epoch !== this.subscriptionEpoch) throw new Error('Subscription session changed');
     const resp = decodeSubscribeResponse(raw);
     // Track on success so reconnect can replay; key is channel_id+channel_type.
     if (resp.reason_code === 0) {
       if (req.action === SubscribeAction.Subscribe) {
-        this.activeSubscriptions.set(subKey(req.channel_id, req.channel_type), req);
+        const key = subKey(req.channel_id, req.channel_type);
+        // Replaying the stored request must not promote it over newer activity.
+        if (this.activeSubscriptions.get(key) !== req) {
+          this.activeSubscriptions.delete(key);
+          this.activeSubscriptions.set(key, req);
+        }
       } else if (req.action === SubscribeAction.Unsubscribe) {
         this.activeSubscriptions.delete(subKey(req.channel_id, req.channel_type));
       }
@@ -1589,6 +1616,10 @@ export class PrivchatClient {
       }
     }
 
+    if (this.lastAuth && this.lastAuth.user_id !== user_id) {
+      this.subscriptionEpoch++;
+      this.activeSubscriptions.clear();
+    }
     this.lastAuth = { user_id, access_token: token, device_id };
     this.setReadiness('authenticated');
     this.setState('authenticated');
@@ -1697,6 +1728,8 @@ export class PrivchatClient {
    * Mirrors Rust `subscribe_channel(channel_id, channel_type, token?)`.
    * `channel_type` is the wire value (`ChannelType`: 1=Direct, 2=Group, 3=Room);
    * Room subscriptions must carry the ticket in `token`.
+   * At 32 slots this releases the least recently subscribed unticketed channel
+   * first. Call subscribeChannel again when revisiting an evicted channel.
    * Throws `SubscribeError` when the server returns a non-zero reason_code.
    */
   async subscribeChannel(
@@ -1704,13 +1737,20 @@ export class PrivchatClient {
     channel_type: ChannelType | number,
     token?: string,
   ): Promise<SubscribeResponse> {
-    const resp = await this.subscribe({
-      setting: 0,
-      local_message_id: '0',
-      channel_id,
-      channel_type,
-      action: SubscribeAction.Subscribe,
-      param: token ?? '',
+    const resp = await this.queueSubscription(async epoch => {
+      const key = subKey(channel_id, channel_type);
+      if (!this.activeSubscriptions.has(key) && this.activeSubscriptions.size >= 32) {
+        const victim = [...this.activeSubscriptions.values()].find(entry => !entry.param);
+        if (!victim) throw new Error('Subscription capacity reserved by ticketed rooms');
+        const released = await this.sendSubscription({
+          ...victim, action: SubscribeAction.Unsubscribe, param: '', local_message_id: '0',
+        }, {}, epoch);
+        if (released.reason_code !== 0) throw new SubscribeError('unsubscribe', released);
+      }
+      return this.sendSubscription({
+        setting: 0, local_message_id: '0', channel_id, channel_type,
+        action: SubscribeAction.Subscribe, param: token ?? '',
+      }, {}, epoch);
     });
     if (resp.reason_code !== 0) {
       throw new SubscribeError('subscribe', resp);
@@ -4645,6 +4685,8 @@ export class PrivchatClient {
         e instanceof SessionExpiredError
       ) {
         this.lastAuth = null;
+        this.subscriptionEpoch++;
+        this.activeSubscriptions.clear();
         this.cancelReconnect();
         return;
       }
@@ -4666,9 +4708,13 @@ export class PrivchatClient {
     if (this.state !== 'authenticated') return;
     this.cancelReconnect();
     // Auth succeeded → replay subscriptions (best-effort; surface failures via events).
-    for (const req of this.activeSubscriptions.values()) {
+    for (const [key, req] of [...this.activeSubscriptions]) {
       try {
-        await this.subscribe(req);
+        await this.queueSubscription(async epoch => {
+          if (this.activeSubscriptions.get(key) === req) {
+            await this.sendSubscription(req, {}, epoch);
+          }
+        });
       } catch {
         /* keep going; failed re-subscribes can be retried by the app */
       }

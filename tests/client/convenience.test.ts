@@ -385,3 +385,37 @@ describe('AuthorizationError formatting', () => {
     });
   });
 });
+
+it('serializes LRU replacement, protects tickets and waits for release success', async () => {
+  const t = new FakeTransport();
+  const live = new Set<string>();
+  const released: string[] = [];
+  let reject = true;
+  t.responder = pkt => {
+    const req = decodeSubscribeRequest(pkt.payload);
+    let reason_code = 0;
+    if (req.action === SubscribeAction.Unsubscribe) {
+      released.push(req.channel_id);
+      if (reject) reason_code = 8;
+      else live.delete(req.channel_id);
+    } else {
+      live.add(req.channel_id);
+      expect(live.size).toBeLessThanOrEqual(32);
+    }
+    return encodeSubscribeResponse({ ...req, reason_code });
+  };
+  const client = new PrivchatClient({ transport: t });
+  await client.connect();
+  await client.subscribeChannel('100', 3, 'room');
+  await Promise.all(Array.from({ length: 31 }, (_, i) => client.subscribeChannel(String(i + 1), 2)));
+  await client.subscribeChannel('1', 2);
+  await expect(client.subscribeChannel('32', 2)).rejects.toMatchObject({ action: 'unsubscribe' });
+  expect(live.has('32')).toBe(false);
+  reject = false;
+  await Promise.all(['32', '33'].map(id => client.subscribeChannel(id, 2)));
+  expect(released).toEqual(['2', '2', '3']);
+  expect([...live]).toEqual(expect.arrayContaining(['100', '1', '32', '33']));
+  await client.unsubscribeChannel('33', 2);
+  await client.subscribeChannel('34', 2);
+  expect(released).toEqual(['2', '2', '3', '33']);
+});
