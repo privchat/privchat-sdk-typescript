@@ -1011,7 +1011,7 @@ export class PrivchatClient {
    * 否则一个看似本地的调用会在离线时挂住。
    */
   async cachedGroupMembers(
-    groupId: number,
+    groupId: number | string,
     page?: { limit?: number; offset?: number },
   ): Promise<GroupMemberView[]> {
     const db = this.cacheDb;
@@ -1025,7 +1025,7 @@ export class PrivchatClient {
   }
 
   /** 本地已缓存的成员数（≠ 群总人数，后者只有服务端知道）。 */
-  async cachedGroupMemberCount(groupId: number): Promise<number> {
+  async cachedGroupMemberCount(groupId: number | string): Promise<number> {
     if (this.cacheDb === null) return 0;
     return countGroupMembers(this.cacheDb, String(groupId));
   }
@@ -1039,7 +1039,7 @@ export class PrivchatClient {
    *
    * 返回本次应用的变更数。缓存关闭时直接返回 0。
    */
-  async syncGroupMembers(groupId: number): Promise<number> {
+  async syncGroupMembers(groupId: number | string): Promise<number> {
     const db = this.cacheDb;
     if (db === null) return 0;
     const groupIdStr = String(groupId);
@@ -1068,18 +1068,29 @@ export class PrivchatClient {
       });
 
       const items = resp.items ?? [];
-      const upserts: GroupMemberRecord[] = [];
-      const deletions: Array<[string, string]> = [];
+      if (this.cacheDb !== db) return applied;
+      const changes = new Map<string, GroupMemberRecord | null>();
       const now = Date.now();
       for (const item of items) {
-        if (item.deleted === true || item.payload == null) {
-          deletions.push([groupIdStr, String(item.entity_id)]);
+        // The server sends group_id:user_id even for payload-less tombstones.
+        const parts = String(item.entity_id).split(':');
+        const uid = parts.at(-1)!;
+        if (!Number.isSafeInteger(item.version) || item.version <= since ||
+            item.version > (resp.next_version ?? since)) {
+          throw new Error('Invalid group member version');
+        }
+        if (parts.length > 2 || (parts.length === 2 && parts[0] !== groupIdStr) || !/^\d+$/.test(uid)) {
+          throw new Error('Invalid group member key');
+        }
+        if (item.deleted === true) {
+          changes.set(uid, null);
           continue;
         }
         const p = item.payload;
-        upserts.push({
+        if (p == null) throw new Error('Missing group member payload');
+        changes.set(uid, {
           group_id: groupIdStr,
-          user_id: String(p.user_id ?? p.uid ?? item.entity_id),
+          user_id: uid,
           role: numericRoleToString(p.role),
           alias: typeof p.alias === 'string' ? p.alias : undefined,
           is_muted: p.is_muted === true,
@@ -1088,22 +1099,32 @@ export class PrivchatClient {
           cached_at: now,
         });
       }
-      if (upserts.length > 0) await upsertGroupMembers(db, upserts);
-      if (deletions.length > 0) await db.group_members.bulkDelete(deletions);
-      applied += items.length;
-
-      // 水位必须显式推进并落库：tombstone 会把行删掉，靠行推水位会让这批
-      // tombstone 每次都重下发一遍，永远追不平。
       const next = resp.next_version ?? since;
-      const advanced = next > since;
-      if (advanced) {
-        await advanceGroupMemberWatermark(db, groupIdStr, next);
-        since = next;
+      if ((resp.has_more || items.length) && (!Number.isSafeInteger(next) || next <= since)) {
+        throw new Error('Group member sync stalled');
       }
-      // 没有下一页，或水位没前进（再问一次只会拿到同一页）就停。
-      if (resp.has_more !== true || !advanced) break;
+      const committed = await db.transaction('rw', db.group_members, db.cache_metadata, async () => {
+        if (await groupMemberSyncWatermark(db, groupIdStr) !== since) return false;
+        await advanceGroupMemberWatermark(db, groupIdStr, next);
+        const upserts: GroupMemberRecord[] = [];
+        const deletions: Array<[string, string]> = [];
+        for (const [uid, row] of changes) {
+          if (row) upserts.push(row);
+          else deletions.push([groupIdStr, uid]);
+        }
+        if (upserts.length) await upsertGroupMembers(db, upserts);
+        if (deletions.length) await db.group_members.bulkDelete(deletions);
+        return true;
+      });
+      if (!committed) {
+        since = await groupMemberSyncWatermark(db, groupIdStr);
+        continue;
+      }
+      applied += items.length;
+      since = next;
+      if (!resp.has_more) return applied;
     }
-    return applied;
+    throw new Error('Group member sync page budget exhausted');
   }
 
   private requireCache(): { db: CacheDB; store: MessageStore } {
@@ -3798,6 +3819,13 @@ export class PrivchatClient {
           throw new EntityDependencyUnresolvedError('user', targetUid);
         }
         return String(this.userStore.maxSyncVersion());
+      }
+      case 'group_member': {
+        const id = scope?.replace(/^group:/, '');
+        if (!id || !/^[1-9]\d{0,19}$/.test(id) || BigInt(id) > 0xffffffffffffffffn) return undefined;
+        await this.syncGroupMembers(id);
+        if (this.cacheDb !== db) return undefined;
+        return String(await groupMemberSyncWatermark(db, id));
       }
       case 'group':
         if (this.groupStore === null) return undefined;

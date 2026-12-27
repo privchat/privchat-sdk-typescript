@@ -131,3 +131,62 @@ describe('entity invalidation control push', () => {
     expect(events.some((entry) => entry.event.type === 'message_received')).toBe(false);
   });
 });
+
+it('syncs scoped group_member pages and persists the composite tombstone watermark', async () => {
+  const { CacheDB } = await import('../../src/cache-idb.js');
+  const { uniqueDbName } = await import('./unique-db.js');
+  const db = new CacheDB(uniqueDbName('roster'));
+  const transport = new FakeTransport();
+  const client = new PrivchatClient({ transport, cache: { enabled: true, db } });
+  await client.connect();
+  const id = '9007199254740993';
+  const rpc = vi.fn()
+    .mockResolvedValueOnce({ items: [
+      { entity_id: id + ':7', version: 1, payload: { role: 1 } },
+      { entity_id: id + ':8', version: 2, payload: { alias: 'Jo' } },
+    ], next_version: 2, has_more: true })
+    .mockResolvedValueOnce({ items: [
+      { entity_id: id + ':7', version: 3, deleted: true },
+    ], next_version: 3 })
+    .mockResolvedValueOnce({ items: [], next_version: 3, has_more: true });
+  Object.defineProperty(client, 'rpcCallTyped', { value: rpc });
+  const events: SequencedSdkEvent[] = [];
+  client.observeEvents(event => events.push(event));
+  const push = invalidationPush();
+  push.payload = encodeEntityInvalidationBatch({
+    schema_version: 1, notification_id: '12', committed_at_ms: 1_780_000_000_124,
+    items: [{ entity_type: 'group_member', entity_id: '7', scope: 'group:' + id,
+      target_version: '0', mutation_hint: 'upsert' }],
+  });
+  transport.fireMessage(new Packet({
+    packetType: PacketType.OneWay, messageId: 0, bizType: MessageType.PushMessageRequest,
+    payload: encodePushMessageRequest(push),
+  }));
+  await vi.waitFor(() => expect(events.map(e => e.event)).toContainEqual(
+    expect.objectContaining({ type: 'entity_changed', entity_type: 'group_member', version: '3' }),
+  ), { timeout: 5000 });
+  expect(await client.cachedGroupMembers(id)).toMatchObject([{ user_id: '8', alias: 'Jo' }]);
+  await expect(client.syncGroupMembers(id)).rejects.toThrow('stalled');
+  expect(rpc.mock.calls.map(([, req]) => [req.scope, req.since_version]))
+    .toEqual([[id, 0], [id, 2], [id, 3]]);
+  await db.delete();
+});
+
+it('rolls back a failed roster page and retries from the previous watermark', async () => {
+  const { CacheDB } = await import('../../src/cache-idb.js');
+  const { uniqueDbName } = await import('./unique-db.js');
+  const db = new CacheDB(uniqueDbName('roster-rollback'));
+  const client = new PrivchatClient({ transport: new FakeTransport(), cache: { enabled: true, db } });
+  const rpc = vi.fn().mockResolvedValue({
+    items: [{ entity_id: '23:7', version: 1, payload: { role: 1 } }], next_version: 1,
+  });
+  Object.defineProperty(client, 'rpcCallTyped', { value: rpc });
+  const write = vi.spyOn(db.group_members, 'bulkPut').mockRejectedValueOnce(new Error('disk full'));
+  await expect(client.syncGroupMembers(23)).rejects.toThrow('disk full');
+  write.mockRestore();
+  expect(await client.cachedGroupMemberCount('23')).toBe(0);
+  await client.syncGroupMembers(23);
+  expect(rpc.mock.calls.map(([, req]) => req.since_version)).toEqual([0, 0]);
+  expect(await client.cachedGroupMembers('23')).toMatchObject([{ user_id: '7', role: 'owner' }]);
+  await db.delete();
+});
