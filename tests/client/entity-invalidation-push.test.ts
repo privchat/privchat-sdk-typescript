@@ -6,6 +6,7 @@ import {
   PrivchatClient,
   encodeEntityInvalidationBatch,
   encodePushMessageRequest,
+  encodePushBatchRequest,
   type PushMessageRequest,
   type SequencedSdkEvent,
 } from '../../src/index.js';
@@ -233,3 +234,28 @@ it('resumes a 10,001-member roster at the page budget and applies subsequent rem
     await db.delete();
   }
 }, 60000);
+
+it.each([false, true])('repairs canonical mutations without inserting the event as a message (batch=%s)', async batch => {
+  const transport = new FakeTransport();
+  const client = new PrivchatClient({ transport });
+  await client.connect();
+  const syncChannel = vi.fn().mockResolvedValue({ status: 'synced' });
+  Object.defineProperty(client, 'syncEngine', { value: { syncChannel } });
+  const events: SequencedSdkEvent[] = [];
+  client.observeEvents(event => events.push(event));
+  const push = {
+    ...invalidationPush(), channel_id: '9007199254740995', channel_type: 2,
+    message_seq: 13, topic: 'timeline.canonical.v1',
+  };
+  const fire = () => transport.fireMessage(new Packet({
+    packetType: PacketType.OneWay, messageId: 0,
+    bizType: batch ? MessageType.PushBatchRequest : MessageType.PushMessageRequest,
+    payload: batch ? encodePushBatchRequest({ messages: [push] }) : encodePushMessageRequest(push),
+  }));
+  fire();
+  fire();
+  await vi.waitFor(() => expect(syncChannel).toHaveBeenCalledWith(push.channel_id, 2));
+  expect(syncChannel).toHaveBeenCalledTimes(1);
+  expect(JSON.stringify(events)).not.toContain('timeline.canonical.v1');
+  await client.dispose();
+});

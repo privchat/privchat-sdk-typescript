@@ -667,12 +667,20 @@ export class SyncEngine {
             candidate = { ...candidate, updated_at: maxTimestampSeen };
             mutated = true;
           }
-          if (unreadBump > 0) {
+          // A revoke on a later page retires a previously counted foreign
+          // message once. Never consume an unrelated pending bootstrap badge.
+          let retired = 0;
+          for (const id of revoked) {
+            const row = onDisk.get(`s:${id}`);
+            if (row && !row.revoked && row.from_uid !== currentUserId &&
+                row.message_type !== 'system' && BigInt(row.pts ?? '0') > BigInt(readPts)) retired++;
+          }
+          if (unreadBump > 0 || retired > 0) {
             const pending = channelBefore.unread_backfill_remaining ?? 0;
             const covered = Math.min(pending, unreadBump);
             candidate = {
               ...candidate,
-              unread_count: channelBefore.unread_count + unreadBump - covered,
+              unread_count: Math.max(pending, channelBefore.unread_count - retired) + unreadBump - covered,
               unread_backfill_remaining: (pending - covered) || undefined,
             };
             mutated = true;
@@ -714,6 +722,22 @@ export class SyncEngine {
             .equals([channel_id, sid])
             .first();
           if (row !== undefined) finalRows.push(row);
+        }
+        // A replay push can land after bootstrap but before difference. If
+        // this page proves the entire unread interval, use its durable rows
+        // (including already inserted pushes) instead of adding the two counts.
+        if (projection?.unread_backfill_remaining && currentUserId !== undefined &&
+            cursor === server_current_pts && cursor === projection.latest_pts &&
+            !projection.gap_after_pts && BigInt(cursor) > BigInt(readPts)) {
+          const start = BigInt(readPts) + 1n;
+          const tail = commits.filter(c => BigInt(c.pts) >= start);
+          if (BigInt(tail.length) === BigInt(cursor) - BigInt(readPts) &&
+              tail.every((c, i) => BigInt(c.pts) === start + BigInt(i))) {
+            const count = finalRows.filter(r => BigInt(r.pts ?? '0') >= start &&
+              !r.revoked && r.from_uid !== currentUserId && r.message_type !== 'system').length;
+            nextChannel = { ...projection, unread_count: count, unread_backfill_remaining: undefined };
+            await db.channels.put(nextChannel);
+          }
         }
         // A difference can supply the missing send ACK. Retire the matching
         // command with the page, including when a self-push arrived first.

@@ -3610,6 +3610,7 @@ export class PrivchatClient {
         // BEFORE any user-visible event — these are SDK-internal sync
         // signals, not user messages, and must not surface via
         // onPushMessage / cache / unread_count.
+        if (this.consumeTimelinePush(message)) return;
         if (this.maybeConsumeReadCursorPush(message)) return;
         if (this.maybeConsumeEntityInvalidationPush(message)) return;
         this.bus.emit({ type: 'message_received', message });
@@ -3622,8 +3623,11 @@ export class PrivchatClient {
         // inside PushBatch in practice. If that assumption breaks, add
         // a per-item filter here.
         const batch = decodePushBatchRequest(ctx.data);
-        this.bus.emit({ type: 'message_batch_received', batch });
-        for (const m of batch.messages) this.absorbPushIntoCache(m);
+        const messages = batch.messages.filter(m => !this.consumeTimelinePush(m));
+        if (messages.length || !batch.messages.length) {
+          this.bus.emit({ type: 'message_batch_received', batch: { ...batch, messages } });
+          for (const m of messages) this.absorbPushIntoCache(m);
+        }
         return;
       }
       case MessageType.PongResponse:
@@ -3640,6 +3644,19 @@ export class PrivchatClient {
         // a future observability hook, not the protocol facade.
         return;
     }
+  }
+
+  private consumeTimelinePush(push: PushMessageRequest): boolean {
+    if (push.topic !== 'timeline.canonical.v1' || this.syncEngine === null) return false;
+    // The envelope ID identifies an event, not the affected message. Let
+    // difference apply the mutation before advancing the contiguous cursor.
+    this.queueEntityInvalidation({
+      entity_type: 'message_timeline',
+      scope: String(push.channel_type) + ':' + push.channel_id,
+      target_version: String(push.message_seq),
+      mutation_hint: 'unknown',
+    });
+    return true;
   }
 
   private maybeConsumeEntityInvalidationPush(message: PushMessageRequest): boolean {
@@ -3840,6 +3857,15 @@ export class PrivchatClient {
     entityType: string,
     scope?: string,
   ): Promise<string | undefined> {
+    if (entityType === 'message_timeline') {
+      const match = /^([12]):([1-9]\d{0,19})$/.exec(scope ?? '');
+      if (!match || this.syncEngine === null || BigInt(match[2]!) > 0xffffffffffffffffn) {
+        return undefined;
+      }
+      // Revoke events advance the channel timeline, not the entity store.
+      await this.syncChannel(match[2]!, Number(match[1]));
+      return undefined;
+    }
     const db = this.cacheDb;
     if (db === null) return undefined;
     switch (entityType) {

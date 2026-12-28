@@ -206,6 +206,16 @@ describe('SyncEngine', () => {
     expect(h.store.getChannel(CHANNEL_ID, CHANNEL_TYPE)?.unread_count).toBe(3);
   });
 
+  it('reconciles a stale entity badge only with full coverage through the head', async () => {
+    const h = newHarness({ selfUid: SELF_UID });
+    seedChannel(h.store, { unread_count: 2, unread_backfill_remaining: 2 });
+    h.pageQueue.push(okPage([commit(1), commit(2, { sender_id: SELF_UID })], 2));
+    await h.engine.syncChannel(CHANNEL_ID, CHANNEL_TYPE);
+    const channel = h.store.getChannel(CHANNEL_ID, CHANNEL_TYPE)!;
+    expect(channel.unread_count).toBe(1);
+    expect(channel.unread_backfill_remaining).toBeUndefined();
+  });
+
   it('applies a missed revoke to the original row without inserting an event or unread', async () => {
     const h = newHarness({ selfUid: SELF_UID });
     seedChannel(h.store);
@@ -226,7 +236,7 @@ describe('SyncEngine', () => {
       id: original.id, pts: '1', revoked: true,
     });
     expect(h.store.getMessages(CHANNEL_ID, CHANNEL_TYPE).find(row => row.id === original.id)?.revoked).toBe(true);
-    expect(h.store.getChannel(CHANNEL_ID, CHANNEL_TYPE)).toMatchObject({ latest_pts: '3', unread_count: 2 });
+    expect(h.store.getChannel(CHANNEL_ID, CHANNEL_TYPE)).toMatchObject({ latest_pts: '3', unread_count: 1 });
   });
 
   it('applies a canonical revoke to a message from the same page without counting it as unread', async () => {
