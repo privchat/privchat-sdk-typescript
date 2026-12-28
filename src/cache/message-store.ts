@@ -458,6 +458,7 @@ function messageEquals(a: MessageRecord, b: MessageRecord): boolean {
     a.message_type === b.message_type &&
     a.content === b.content &&
     a.timestamp === b.timestamp &&
+    a.timestamp_precision === b.timestamp_precision &&
     a.status === b.status &&
     a.revoked === b.revoked &&
     bytesEqual(a.payload, b.payload)

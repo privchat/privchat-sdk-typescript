@@ -1020,6 +1020,7 @@ export class OutboxEngine {
       content: decodeRebuildableContent(entry),
       payload: entry.payload,
       timestamp: entry.created_at,
+      timestamp_precision: 'local',
       status: 'pending',
     };
   }

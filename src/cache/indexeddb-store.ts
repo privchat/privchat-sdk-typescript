@@ -31,7 +31,7 @@ import {
   decodeRebuildableContent,
   isRebuildableFromPayload,
 } from './rebuild.js';
-import { mergeSentAt } from './canonical-inbound.js';
+import { mergeSentAt, recordTime } from './canonical-inbound.js';
 
 
 /**
@@ -174,16 +174,8 @@ export async function upsertMessages(
       // 所以唯一合法的分歧是分辨率（push 只有秒，history/sync 有毫秒）。低精度永不
       // 覆盖高精度，否则 history 拿到的 .317 会被随后到达的 push 改成 .000。
       const time = mergeSentAt(
-        existing === undefined
-          ? undefined
-          : {
-              ms: existing.timestamp,
-              precision: existing.timestamp_precision ?? 'milliseconds',
-            },
-        {
-          ms: record.timestamp,
-          precision: record.timestamp_precision ?? 'milliseconds',
-        },
+        existing && recordTime(existing),
+        existing && !record.content && existing.content ? recordTime(existing) : recordTime(record),
       );
       if (time.conflict) {
         // 同精度但值不同 = 某一端的数据坏了。保留先到的，别让 replay 覆盖，
@@ -407,8 +399,12 @@ export async function applyAck(
     // Either way the other row is absorbed below, so one message stays one
     // row.
     const keep = local;
+    const prior = mergeSentAt(local && recordTime(local), recordTime(acked));
+    const time = remote ? mergeSentAt(prior, recordTime(remote)) : prior;
     const merged: MessageRecord = {
       ...acked,
+      timestamp: time.ms,
+      timestamp_precision: time.precision,
       id: keep?.id ?? acked.id,
       // Position does not change just because the message was acknowledged.
       // Position is inherited from whichever row already had one: being

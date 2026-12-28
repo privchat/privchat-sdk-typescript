@@ -613,6 +613,7 @@ export class CacheDB extends Dexie {
               content: decodeRebuildableContent(entry),
               payload: entry.payload,
               timestamp: Number(o.created_at ?? Date.now()),
+              timestamp_precision: 'local',
               status: 'pending',
               local_order_seq: seq,
             };

@@ -57,6 +57,10 @@ export function mergeSentAt(
   if (existing === undefined || existing.ms <= 0) {
     return { ...incoming, conflict: false };
   }
+  // An ACK binds identifiers but contains no send time. Never rank the
+  // optimistic device clock as a server timestamp, even across seconds.
+  if (incoming.ms <= 0 || incoming.precision === 'local') return { ...existing, conflict: false };
+  if (existing.precision === 'local') return { ...incoming, conflict: false };
   if (existing.precision === incoming.precision) {
     return {
       ms: existing.ms,
@@ -73,7 +77,14 @@ export function mergeSentAt(
 }
 
 /** 时间戳精度。wire 上两种都有，合并时必须知道手里这个是哪种。 */
-export type TimePrecision = 'seconds' | 'milliseconds';
+export type TimePrecision = 'local' | 'seconds' | 'milliseconds';
+
+export function recordTime(row: { timestamp: number; timestamp_precision?: TimePrecision; status: string }) {
+  return {
+    ms: row.timestamp,
+    precision: row.timestamp_precision ?? (row.status === 'pending' ? 'local' : 'milliseconds'),
+  } as const;
+}
 
 /** 一条服务端消息的规范形态。 */
 export interface CanonicalInboundMessage {

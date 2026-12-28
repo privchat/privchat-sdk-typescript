@@ -260,3 +260,34 @@ describe('send-time precision survives persistence', () => {
     }
   });
 });
+
+it('ACK keeps optimistic time provisional until push/history in either order', async () => {
+  const { CacheDB } = await import('../../src/cache-idb.js');
+  const { applyAck, upsertMessages, getMessageWindow } = await import('../../src/cache/indexeddb-store.js');
+  const { mergeOnPushAbsorb } = await import('../../src/cache/merge.js');
+  for (const first of ['ack', 'push', 'history']) {
+    const db = new CacheDB('ack-time-' + first + Math.random());
+    try {
+      const pending = {
+        id: 'a', channel_id: 'c', channel_type: 1, local_message_id: '1', from_uid: '9',
+        message_type: 'text', content: 'hi', payload: new Uint8Array(), status: 'pending' as const,
+        timestamp: 1785148269999, timestamp_precision: 'local' as const,
+      };
+      const ack = { ...pending, server_message_id: '604621803637178368', status: 'sent' as const };
+      const push = { ...ack, timestamp: 1785148271000, timestamp_precision: 'seconds' as const };
+      const history = { ...ack, timestamp: 1785148271317, timestamp_precision: 'milliseconds' as const };
+      await upsertMessages(db, [pending]);
+      if (first !== 'ack') await upsertMessages(db, [first === 'push' ? push : history]);
+      const bound = await applyAck(db, ack);
+      expect(bound.timestamp).toBe(first === 'ack' ? pending.timestamp : first === 'push' ? push.timestamp : history.timestamp);
+      const live = mergeOnPushAbsorb(bound, push, { currentUserId: '9' });
+      expect(live.timestamp).toBe(first === 'history' ? history.timestamp : push.timestamp);
+      await upsertMessages(db, [live, history, push]);
+      const messages = await getMessageWindow(db, 'c', 1, 10);
+      expect(messages).toHaveLength(1);
+      expect(messages[0]).toMatchObject({ id: 'a', timestamp: history.timestamp, timestamp_precision: 'milliseconds' });
+    } finally {
+      db.close();
+    }
+  }
+});

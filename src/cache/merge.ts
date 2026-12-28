@@ -29,6 +29,7 @@
 // once the server proves it committed the message — but correctness no
 // longer depends on getting the ownership test right.
 
+import { mergeSentAt, recordTime } from './canonical-inbound.js';
 import type { MessageRecord } from './types.js';
 
 export interface MergePushContext {
@@ -79,8 +80,13 @@ export function mergeOnPushAbsorb(
   // treating that as a body is what let it blank the text in production.
   const carriesMessageBody = incoming.content !== undefined && incoming.content !== '';
 
+  const time = carriesMessageBody
+    ? mergeSentAt(recordTime(existing), recordTime(incoming))
+    : recordTime(existing);
   return {
     ...existing,
+    timestamp: time.ms,
+    timestamp_precision: time.precision,
     // Identity never moves. §3.3 of SDK_ENTITY_MODEL_SPEC: the stable id is
     // the primary key, and everything the UI holds is keyed by it.
     id: existing.id,

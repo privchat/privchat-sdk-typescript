@@ -1941,6 +1941,7 @@ export class PrivchatClient {
       content: input.content,
       payload,
       timestamp: Date.now(),
+      timestamp_precision: 'local',
       status: 'pending',
     };
     // Memory first, so the local echo is on screen in the same tick the user
