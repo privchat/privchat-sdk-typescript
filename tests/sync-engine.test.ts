@@ -206,9 +206,24 @@ describe('SyncEngine', () => {
     expect(h.store.getChannel(CHANNEL_ID, CHANNEL_TYPE)?.unread_count).toBe(3);
   });
 
+  it('does not publish an older page over a live push and a newer read cursor', async () => {
+    const h = newHarness({ selfUid: SELF_UID });
+    seedChannel(h.store);
+    const publish = h.store.upsertMessages.bind(h.store);
+    vi.spyOn(h.store, 'upsertMessages').mockImplementationOnce((...args) => {
+      seedChannel(h.store, { latest_pts: '3', read_pts: '2', unread_count: 1 });
+      return publish(...args);
+    });
+    h.pageQueue.push(okPage([commit(1)], 1));
+    await h.engine.syncChannel(CHANNEL_ID, CHANNEL_TYPE);
+    expect(h.store.getChannel(CHANNEL_ID, CHANNEL_TYPE)).toMatchObject({
+      latest_pts: '3', read_pts: '2', unread_count: 1,
+    });
+  });
+
   it('reconciles a stale entity badge only with full coverage through the head', async () => {
     const h = newHarness({ selfUid: SELF_UID });
-    seedChannel(h.store, { unread_count: 2, unread_backfill_remaining: 2 });
+    seedChannel(h.store, { latest_pts: '2', unread_count: 2, unread_backfill_remaining: 2 });
     h.pageQueue.push(okPage([commit(1), commit(2, { sender_id: SELF_UID })], 2));
     await h.engine.syncChannel(CHANNEL_ID, CHANNEL_TYPE);
     const channel = h.store.getChannel(CHANNEL_ID, CHANNEL_TYPE)!;

@@ -326,7 +326,14 @@ export class SyncEngine {
 
   private resolveCursor(channel_id: string, channel_type: number): string {
     const channel = this.deps.store.getChannel(channel_id, channel_type);
-    return channel?.gap_after_pts ?? channel?.latest_pts ?? '0';
+    const cursor = channel?.gap_after_pts ?? channel?.latest_pts ?? '0';
+    // Push replay may have already moved the visible tail past an
+    // unmaterialized bootstrap badge. Recheck at most one short suffix.
+    if (channel?.unread_backfill_remaining) {
+      const span = BigInt(cursor) - BigInt(channel.read_pts);
+      if (span > 0n && span <= 100n) return channel.read_pts;
+    }
+    return cursor;
   }
 
   private snapshotLatestPts(
@@ -338,6 +345,16 @@ export class SyncEngine {
       this.deps.store.getChannel(channel_id, channel_type)?.latest_pts ??
       fallback
     );
+  }
+
+  private publishChannel(page: ChannelRecord): void {
+    const { store } = this.deps;
+    const live = store.getChannel(page.channel_id, page.channel_type);
+    // Pushes and read receipts update memory immediately while their IDB
+    // writes queue behind this page. Never publish an older projection.
+    if (live && (BigInt(live.latest_pts) > BigInt(page.latest_pts) ||
+        BigInt(live.read_pts) > BigInt(page.read_pts))) return;
+    store.upsertChannel(page);
   }
 
   /**
@@ -352,14 +369,13 @@ export class SyncEngine {
     cursor: string,
   ): Promise<void> {
     const { db, store } = this.deps;
-    const channel = store.getChannel(channel_id, channel_type);
-    const nextChannel =
-      channel && channel.server_current_pts !== server_current_pts
-        ? { ...channel, server_current_pts }
-        : undefined;
-    const previous = await cacheGetSyncState(db, channel_id, channel_type);
-
+    let nextChannel: ChannelRecord | undefined;
     await db.transaction('rw', db.channels, db.sync_state, async () => {
+      const previous = await cacheGetSyncState(db, channel_id, channel_type);
+      const channel = (await db.channels.get(channel_id)) ?? store.getChannel(channel_id, channel_type);
+      if (channel && channel.server_current_pts !== server_current_pts) {
+        nextChannel = { ...channel, server_current_pts };
+      }
       if (nextChannel !== undefined) {
         await db.channels.put(nextChannel);
       }
@@ -373,7 +389,7 @@ export class SyncEngine {
       });
     });
 
-    if (nextChannel !== undefined) store.upsertChannel(nextChannel);
+    if (nextChannel !== undefined) this.publishChannel(nextChannel);
   }
 
   // ----- Internal: 20900 resync recovery -----
@@ -786,7 +802,7 @@ export class SyncEngine {
       store.upsertMessages(channel_id, channel_type, page.upserts, true);
     }
     if (page.nextChannel !== undefined) {
-      store.upsertChannel(page.nextChannel);
+      this.publishChannel(page.nextChannel);
     }
 
     for (const event of page.delivered) this.deps.emit(event);
