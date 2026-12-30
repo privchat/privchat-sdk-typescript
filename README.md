@@ -893,3 +893,13 @@ Gate. Disconnect cancels the pass. Authentication follows transport setup.
 For text retries, reuse the original nonzero decimal u64 `local_message_id`.
 The built-in generator is monotonic within a module instance only. Hosts
 sharing an outbox across tabs should coordinate ID allocation.
+
+### MsgTrans 2.1 compatibility
+
+For source builds, check out `msgtrans-typescript` at `ab8f3f3` alongside
+this SDK and build it first. The npm beta version alone cannot identify
+the new API. A packet's `metadata` contains opaque bytes between its v1
+header and its FlatBuffers payload. Use `limits.maxMetadataSize` to bound
+that field. Application notification metadata stays in the payload.
+The client leaves Gate-internal routing and tracing fields to trusted peers.
+Run `npm test -- tests/auth-roundtrip.test.ts` to check the installed transport.

@@ -27,11 +27,12 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: privchat/privchat-protocol
+          ref: 5d33d9411395d994fa4bf82f0888d08c88794ba4
           path: privchat-protocol
       - uses: actions/checkout@v4
         with:
           repository: zoujiaqing/msgtrans-typescript
-          ref: 06981f7a3ba75cdfa2a818e39be39502afe30200
+          ref: ab8f3f30f8f4adb1c2480e42d703d09dac71f423
           path: msgtrans-typescript
       - uses: actions/setup-node@v4
         with:

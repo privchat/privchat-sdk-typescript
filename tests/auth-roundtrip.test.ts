@@ -1,3 +1,4 @@
+import { Packet, WIRE_MAX_METADATA_SIZE } from "@msgtrans/client";
 import { describe, expect, it } from 'vitest';
 import {
   decodeAuthorizationRequest,
@@ -121,4 +122,20 @@ describe('AuthorizationResponse', () => {
     const got = decodeAuthorizationResponse(encodeAuthorizationResponse(msg));
     expect(got).toEqual(msg);
   });
+});
+
+it('keeps MsgTrans 2.1 metadata outside the FlatBuffers authorization body', () => {
+  const body = encodeAuthorizationRequest(baseRequest());
+  const packet = Packet.request(7, body);
+  const plain = packet.encode();
+  expect(packet.metadataLength).toBe(0);
+  const metadata = new TextEncoder().encode('route:abc');
+  packet.setMetadata(metadata);
+  const frame = packet.encode();
+  expect(frame.slice(8, 10)).toEqual(Uint8Array.of(0, 9));
+  expect(frame.slice(25)).toEqual(plain.slice(16));
+  const parsed = Packet.decodeExact(frame);
+  expect(parsed.metadata).toEqual(metadata);
+  expect(decodeAuthorizationRequest(parsed.payload)).toEqual(decodeAuthorizationRequest(body));
+  expect(WIRE_MAX_METADATA_SIZE).toBe(65535);
 });
